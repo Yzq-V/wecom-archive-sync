@@ -1,301 +1,244 @@
-# 企业微信会话存档云边同步 · WeCom Archive Sync
+# wecom-archive-sync · 企业微信会话存档云边同步
 
-> 一套可独立部署、即插即用的**企业微信会话存档**云边同步框架：云端负责拉取 / 解密 / 入库 / 媒体缓存，边缘盒子负责落库与**可插拔的问答 / 语音转写处理器**，两者通过带 HMAC 鉴权的 WebSocket 长连接 + HTTP 轮询兜底协同工作。
+> 云端拉取 + 边缘盒子解密入库的可迁移框架：把企业微信「会话内容存档」变成可检索、可下载、可对接任何问答后端的数据资产。
 
-本仓库是把企业级项目里沉淀的「会话存档云边同步」能力抽离、脱敏、修 bug 后的通用版本，不包含任何业务数据、密钥或甲方代码，可直接用于你自己的项目。
+企业微信官方只提供 C 版 SDK（`libWeWorkFinanceSdk_C.so`）负责拉取与解密，没有现成的「多企业 / 多盒子 / 落库 / 归档 / 对外查询」链路。本仓库把这套链路拆成两个可独立部署的进程：
+
+- **cloud（云端）**：按企业拉取会话存档 → 解密 → 落库 → 下载媒体；对盒子提供 WebSocket 长连接（下发查询 / 语音识别 / 项目列表），对外提供带 API Key 的 SSE 查询接口与归档查询接口。
+- **box（边缘盒子）**：装在客户内网的 Linux 小主机上，连云端 WebSocket，负责把云端下发的查询交给「可插拔的问答后端」，并把本地缓存的消息与媒体落盘。
+
+两端的问答后端、ASR 后端都是**接口 + 环境变量切换**的，默认 `echo` 处理器开箱即可跑通全链路，接入真实 RAG / 大模型只需换一个环境变量。
 
 ## 功能概览
 
-- **云端拉取**：按 corp 维护 `seq` 游标，定时调用企业微信会话存档 SDK 拉取消息，RSA 解密 `encrypt_random_key` → SDK 解密消息明文 → 入库；媒体文件分片下载并缓存，通过 `/media/{client_id}/{msg_id}` 鉴权下载。
-- **云边长连接**：盒子通过 WebSocket 连接云端，首条消息完成 HMAC 鉴权；云端可按 `id` 下发 `query` / `asr_request` / `get_projects`，每个请求使用独立队列，流式回传 `query_chunk` / `query_done`。
-- **轮询兜底**：WebSocket 不可用时盒子仍可通过 `after_id` 游标轮询 `/api/{client_id}/raw_messages`，断线不丢消息、重复消息按 `msg_id` 去重。
-- **即插即用处理器**：盒子侧问答后端支持 `echo`（演示）、`http`（任意返回 JSON / SSE 的接口，例如 RAGFlow / Dify / 自研 RAG）、`openai`（OpenAI 兼容大模型接口，含 DeepSeek / 通义 / Ollama）；语音转写支持 `none` / `http`。
-- **多租户与安全**：注册需 `X-Register-Token`；盒子 HTTP 接口用 `X-Client-Id / X-Timestamp / X-Signature` 做 HMAC-SHA256 鉴权（300s 时间窗）；`/api/public/*` 需 `X-Api-Key`；`/api/admin/*` 需 `X-Admin-Token`；媒体路径做穿越校验；CORS 可配置。
-- **运维接口**：企业微信凭据校验（`gettoken`）、客户端列表、手动触发拉取、操作审计。
-- **本地可跑**：默认 SQLite，不依赖 MySQL / Redis，克隆后按 README 即可启动；也支持 MySQL。
-
-## 架构
-
-```
-                         ┌────────────────────────────── 云端 cloud/app ──────────────────────────────┐
-  企业微信会话存档 API ──►│ pull_worker（定时子进程）──► seq_control / raw_messages / media_files (DB)    │
-   (libWeWorkFinanceSdk) │        ▲                                                                    │
-                         │ scheduler (APScheduler, 60s)                                                │
-                         │                                                                             │
-                         │ FastAPI: /register  /ws/{client_id}  /api/{client_id}/*  /media/*  /api/public/*  /api/admin/*
-                         └───────────────▲───────────────────────────────────────────────▲──────────────┘
-                                         │ WebSocket（HMAC auth，查询/ASR/项目列表）        │ HTTP（服务号等内部调用方）
-                                         │                                               │
-                         ┌───────────────┴──────────── 盒子 box/agent ─────────────────┴──────────────┐
-                         │ ws_client（长连接 + 60s 轮询兜底）──► 本地 SQLite（wecom_groups / wecom_messages）│
-                         │ dispatch：query → QueryHandler（echo/http/openai，流式 chunk）                │
-                         │           asr_request → AsrHandler（none/http）                               │
-                         │           get_projects → 本地项目列表                                         │
-                         └─────────────────────────────────────────────────────────────────────────────┘
-```
-
-更详细的时序与协议说明见 [`docs/architecture.md`](docs/architecture.md)。
+- 企业微信会话存档拉取（`GetChatData` → RSA 私钥解 `encrypt_random_key` → `DecryptData`）与 seq 游标持久化
+- 媒体文件分片下载（`GetMediaData`）与本地归档、HTTP 下载
+- 多租户：一个云端实例管理多个企业（`corp_id`）/ 多个盒子（`client_id`）
+- 云端 ↔ 盒子 WebSocket：认证、心跳、查询流式回传、ASR 结果回传、项目列表同步
+- 可插拔问答后端：`echo`（演示）/ `http`（任意 HTTP/SSE 接口）/ `openai`（OpenAI 兼容 Chat Completions）
+- 可插拔 ASR 后端：`none` / `http`
+- 对外 API：`/api/public/query_stream`（SSE）、`/api/public/query`、`/api/public/transcribe`、`/api/public/projects`、`/api/public/client_lookup`
+- 管理 API：`/api/admin/verify`（校验企微凭据）、`/api/admin/clients`、`/api/admin/pull`（手动触发拉取）
+- 安全：HMAC-SHA256 请求签名、WebSocket 认证、静态 Token、路径穿越校验、CORS 白名单
 
 ## 技术栈
 
 | 层 | 技术 |
 |---|---|
-| 云端 API | Python 3.10+、FastAPI、Uvicorn、SQLAlchemy 2.x、Pydantic Settings |
-| 云端任务 | APScheduler（子进程拉取）、PyCryptodome（RSA PKCS#1 v1.5） |
-| 云边通信 | WebSocket（`websockets`）、HTTP 轮询兜底、HMAC-SHA256 |
-| 盒子 | Python 3.10+、SQLAlchemy、SQLite、`requests`、`websockets` |
-| 存储 | SQLite（默认）/ MySQL 8（可选） |
-| 测试 | pytest（23 项：安全、注册、WS 协议、拉取 worker、盒子落库/轮询/处理器） |
+| 云端服务 | Python 3.10+、FastAPI、uvicorn、SQLAlchemy 2.x、APScheduler |
+| 边缘盒子 | Python 3.10+、websockets、SQLAlchemy 2.x、httpx |
+| 存储 | 默认 SQLite（零依赖），可切 MySQL / PostgreSQL（仅改 `DATABASE_URL`） |
+| 企业微信 SDK | `libWeWorkFinanceSdk_C.so`（官方 C SDK，ctypes 封装） |
+| 加密 | pycryptodome（RSA PKCS#1 v1.5）、hmac/sha256（标准库） |
 
 ## 目录结构
 
 ```
 wecom-archive-sync/
-├── cloud/                     # 云端服务
+├── cloud/                       # 云端服务
 │   ├── app/
-│   │   ├── main.py            # FastAPI 入口：注册 / WS / 公共接口 / 盒子接口 / 媒体
-│   │   ├── config.py          # 环境变量配置（无硬编码密钥）
-│   │   ├── database.py        # SQLAlchemy 引擎与会话
-│   │   ├── models.py          # clients / projects / group_project_map / raw_messages / media_files / seq_control / admin_audit
-│   │   ├── security.py        # HMAC 签名、时间窗、常量时间比较
-│   │   ├── wecom_sdk.py       # 会话存档 C SDK 的 ctypes 封装
-│   │   ├── pull_worker.py     # 拉取、RSA 解密、入库、媒体下载
-│   │   ├── scheduler.py       # 定时调度（子进程执行 pull_worker）
-│   │   ├── connection_manager.py  # WS 连接与 per-query 队列
-│   │   └── admin.py           # 运维接口（凭据校验 / 客户端列表 / 手动拉取）
+│   │   ├── main.py              # FastAPI 入口：注册、WS、对外/管理/归档 API
+│   │   ├── config.py            # 环境变量配置
+│   │   ├── database.py          # SQLAlchemy engine / session
+│   │   ├── models.py            # Client / Project / Group / RawMessage / SeqControl / MediaFile
+│   │   ├── security.py          # HMAC 签名、静态 Token、常量时间比较
+│   │   ├── wecom_sdk.py         # 官方 C SDK 的 ctypes 封装
+│   │   ├── connection_manager.py# 在线盒子连接、查询会话、ASR / 项目列表 future
+│   │   ├── pull_worker.py       # 拉取 → 解密 → 入库 → 下载媒体
+│   │   ├── scheduler.py         # 定时触发 pull_worker
+│   │   └── admin.py             # 管理 API
 │   ├── requirements.txt
 │   └── Dockerfile
-├── box/                       # 边缘盒子
+├── box/                         # 边缘盒子
 │   ├── agent/
-│   │   ├── main.py            # 入口：注册 → 启动 WS + 轮询线程
-│   │   ├── ws_client.py       # 运行时、消息落库、WS 循环、轮询
-│   │   ├── handlers.py        # 可插拔 QueryHandler / AsrHandler
-│   │   ├── sdk.py             # 会话存档 SDK 封装（盒子侧）
-│   │   ├── store.py           # 本地群聊 / 消息存储
-│   │   ├── device_id.py       # 无 sudo 的稳定设备 ID
-│   │   ├── models.py / database.py / config.py
+│   │   ├── main.py              # 入口：建表 → 注册 → 启动 WS + 轮询兜底
+│   │   ├── config.py
+│   │   ├── database.py / models.py / store.py
+│   │   ├── sdk.py               # C SDK 封装 + RSA 私钥解密
+│   │   ├── device_id.py         # 无 sudo 设备指纹
+│   │   ├── handlers.py          # QueryHandler / AsrHandler（echo / http / openai）
+│   │   └── ws_client.py         # WS 客户端 + 消息处理 + 轮询兜底
 │   ├── requirements.txt
 │   └── Dockerfile
-├── docs/architecture.md       # 时序、协议、数据模型
-├── tests/                     # pytest 测试
-├── .env.example               # 全部环境变量示例（云端 + 盒子）
-└── README.md
+├── docs/architecture.md         # 架构、协议、数据流
+├── tests/                       # pytest（云端 + 盒子）
+└── .env.example
 ```
 
-## 快速开始
-
-### 0. 准备
-
-- Python 3.10+
-- 企业微信会话存档的 `corpid`、`secret`、SDK 动态库（`libWeWorkFinanceSdk_C.so`，Linux）与 RSA 私钥文件
-- 若只体验流程，**不需要**企业微信 SDK 也能跑测试（测试用假 SDK）；运行完整云端拉取才需要真实 SDK 与私钥
-
-### 1. 安装依赖
+## 快速开始（本地演示，不需要真实企业微信）
 
 ```bash
 python -m venv .venv
-# Linux / macOS
-source .venv/bin/activate
-# Windows PowerShell
-# .venv\Scripts\Activate.ps1
+. .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r cloud/requirements.txt -r box/requirements.txt -r requirements-dev.txt
 
-pip install -r cloud/requirements.txt -r box/requirements.txt
-pip install pytest   # 仅运行测试需要
+cp .env.example .env          # 按需改 REGISTER_TOKEN / PUBLIC_API_KEY / ADMIN_TOKEN
 ```
 
-### 2. 配置环境变量
-
-```bash
-cp .env.example .env
-```
-
-至少修改：
-
-| 变量 | 说明 |
-|---|---|
-| `REGISTER_TOKEN` | 盒子注册共享密钥（必填，随机长字符串） |
-| `PUBLIC_API_KEY` | 内部调用方访问 `/api/public/*` 的 `X-Api-Key` |
-| `ADMIN_TOKEN` | 运维接口 `/api/admin/*` 的 `X-Admin-Token` |
-| `SDK_PATH` | 会话存档 SDK `.so` 路径 |
-| `PRIVATE_KEY_PATH` | 会话存档 RSA 私钥路径 |
-| `CORP_ID` / `SECRET` | 盒子注册用的企业微信 corp_id / 会话存档 secret（盒子侧配置，见 `.env.example` 底部） |
-
-> 云端与盒子默认都读取仓库根目录的 `.env`；也可用 `ENV_FILE=/path/to/.env` 分别指定。
-
-### 3. 启动云端
+启动云端（在 `cloud/` 目录下）：
 
 ```bash
 cd cloud
 uvicorn app.main:app --host 0.0.0.0 --port 8000
-# 或：python -m uvicorn app.main:app --app-dir cloud --host 0.0.0.0 --port 8000
 ```
 
-启动后：
-
-- `GET http://127.0.0.1:8000/healthz` → `{"ok": true, ...}`
-- 默认每 60s 触发一次 `python -m app.pull_worker`；设置 `SCHEDULER_ENABLED=false` 可关闭定时拉取（仍可手动触发或调用 `/api/admin/pull`）
-
-### 4. 启动盒子
+启动盒子（在 `box/` 目录下，另开一个终端）：
 
 ```bash
 cd box
-python -m agent
+BOX_QUERY_HANDLER=echo python -m agent.main
 ```
 
-首次启动会：
+没有真实 SDK 时，云端拉取会报「SDK 不可用」但**不影响**注册、WebSocket、查询流式链路。要联调真实企业微信，把官方 `libWeWorkFinanceSdk_C.so` 放到 `SDK_PATH`，并配置 `CORP_ID` / `SECRET` / `PRIVATE_KEY_PATH`（企微后台「会话内容存档」生成的 RSA 私钥）。
 
-1. 读取 `BOX_CLIENT_INFO_PATH`（默认 `./box_data/client_info.json`），不存在则用硬件指纹生成设备 ID，调用 `POST /register`（带 `X-Register-Token`）获取 `client_id` 与 `auth_key` 并保存；
-2. 建立 WebSocket 长连接 `/ws/{client_id}` 并发送 `auth`；
-3. 启动 60s 一次的 HTTP 轮询兜底线程。
+## 配置
 
-### 5. 体验问答链路（echo 处理器）
+完整变量见 [`.env.example`](.env.example)。云端与盒子读取同一份环境变量（`pydantic-settings`，大小写不敏感）。
+
+### 云端关键变量
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `DATABASE_URL` | 云端数据库 | `sqlite:///./data/wecom_cloud.db` |
+| `CLOUD_HOST` / `CLOUD_PORT` | 监听地址 | `0.0.0.0` / `8000` |
+| `CLOUD_PUBLIC_URL` | 对外地址（拼接 `media_url`） | `http://127.0.0.1:8000` |
+| `MEDIA_DIR` | 媒体归档目录 | `./data/media` |
+| `SDK_PATH` | `libWeWorkFinanceSdk_C.so` 路径 | `/opt/WeWorkFinanceSdk/libWeWorkFinanceSdk_C.so` |
+| `PRIVATE_KEY_PATH` | 企微会话存档 RSA 私钥 | `/opt/wecom_cloud/private_key.pem` |
+| `REGISTER_TOKEN` | 盒子注册所需 Token（`X-Register-Token`） | 空 = 拒绝注册 |
+| `PUBLIC_API_KEY` | 对外 API Key（`X-Api-Key`） | 空 = 拒绝 |
+| `ADMIN_TOKEN` | 管理 API Token（`X-Admin-Token`） | 空 = 拒绝 |
+| `SCHEDULER_ENABLED` | 是否启用定时拉取 | `true` |
+| `PULL_INTERVAL_SECONDS` | 拉取间隔（最小 10 秒） | `60` |
+| `PULL_BATCH_SIZE` | 每次拉取条数 | `100` |
+| `CORS_ORIGINS` | 允许的来源，逗号分隔 | `*` |
+
+### 盒子关键变量
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `CLOUD_HTTP_URL` | 云端 HTTP 地址 | `http://127.0.0.1:8000` |
+| `CLOUD_WS_URL` | 云端 WS 地址（留空自动由 HTTP 推导） | 空 |
+| `REGISTER_TOKEN` | 与云端一致 | 空 |
+| `CORP_ID` / `SECRET` | 企业微信企业 ID / 会话存档 Secret | 空 |
+| `PRIVATE_KEY_PATH` | RSA 私钥路径 | `./private_key.pem` |
+| `SDK_PATH` | 本地 SDK 路径 | `/opt/WeWorkFinanceSdk/libWeWorkFinanceSdk_C.so` |
+| `BOX_DATABASE_URL` | 盒子本地库 | `sqlite:///./data/box.db` |
+| `BOX_MEDIA_DIR` | 媒体下载目录 | `./data/downloads` |
+| `BOX_CLIENT_INFO_PATH` | 设备凭证文件（首次注册后写入） | `./data/client_info.json` |
+| `BOX_POLL_INTERVAL_SECONDS` | 轮询兜底间隔 | `60` |
+| `BOX_QUERY_HANDLER` | `echo` / `http` / `openai` | `echo` |
+| `BOX_QUERY_HTTP_URL` / `BOX_QUERY_HTTP_TOKEN` | `http` 处理器地址与 Bearer Token | 空 |
+| `BOX_QUERY_OPENAI_BASE_URL` / `..._API_KEY` / `..._MODEL` | `openai` 处理器 | 空 |
+| `BOX_ASR_HANDLER` | `none` / `http` | `none` |
+| `BOX_ASR_HTTP_URL` / `BOX_ASR_HTTP_TOKEN` | ASR 服务地址与 Token | 空 |
+| `BOX_PROJECTS` | 本盒子对外声明的项目列表，`id:name` 逗号分隔 | 空 |
+
+## 运行
+
+### 本地（开发 / 演示）
 
 ```bash
-# 1) 用管理员令牌触发一次拉取（或等待定时任务）
-curl -X POST http://127.0.0.1:8000/api/admin/pull -H "X-Admin-Token: <ADMIN_TOKEN>"
-
-# 2) 非流式提问
-curl -X POST http://127.0.0.1:8000/api/public/query \
-  -H "Content-Type: application/json" -H "X-Api-Key: <PUBLIC_API_KEY>" \
-  -d '{"client_id":"<client_id>","project_name":"demo","question":"你好"}'
-
-# 3) 流式提问（SSE：data: {"event":"chunk","content":"..."} / {"event":"done","full_answer":"..."}）
-curl -N -X POST http://127.0.0.1:8000/api/public/query_stream \
-  -H "Content-Type: application/json" -H "X-Api-Key: <PUBLIC_API_KEY>" \
-  -d '{"client_id":"<client_id>","project_name":"demo","question":"你好"}'
+# 云端
+cd cloud && uvicorn app.main:app --port 8000
+# 盒子
+cd box && python -m agent.main
 ```
 
-## 接入企业微信会话存档
-
-1. 企业微信管理后台 → 管理工具 → **会话内容存档**，开启并配置可见范围，获取该应用的 `corpid` 与 `secret`。
-2. 下载对应平台（Linux x86_64）的 SDK 动态库 `libWeWorkFinanceSdk_C.so`，放到 `SDK_PATH`。
-3. 生成 RSA 密钥对：公钥上传到企业微信后台，私钥放到云端 `PRIVATE_KEY_PATH`（权限 600）。
-4. 把 `corpid` / `secret` 填到 `.env` 的 `CORP_ID` / `SECRET`（盒子注册用；云端拉取使用 `clients` 表里保存的 corp 凭据）。
-5. 在云端通过 `POST /api/{client_id}/projects` 创建项目，`POST /api/{client_id}/groups/bind` 将群聊 `chat_id` 绑定到项目；之后该群的消息会带上 `project_id`。
-
-> 注意：会话存档属于合规敏感能力，请在获得企业授权、告知员工并符合当地法律法规的前提下使用。
-
-## 即插即用：接入你自己的问答 / 语音后端
-
-盒子侧只需改 `.env` 中的处理器类型，不用动一行云端代码：
-
-### HTTP 问答后端（RAGFlow / Dify / 自研 RAG）
-
-```dotenv
-BOX_QUERY_HANDLER=http
-BOX_QUERY_HTTP_URL=http://127.0.0.1:9000/ask
-BOX_QUERY_HTTP_TOKEN=optional-bearer-token
-```
-
-盒子会 `POST {"project_name": "...", "question": "..."}`：
-
-- 若响应是 `application/json`：读取 `answer` / `content` / `text` 字段；
-- 若响应是 `text/event-stream`：逐行读取 `data: {...}`，取 `content` / `delta` / `answer` / `text` 字段，`data: [DONE]` 结束。
-
-### OpenAI 兼容大模型
-
-```dotenv
-BOX_QUERY_HANDLER=openai
-BOX_QUERY_OPENAI_BASE_URL=https://api.deepseek.com/v1
-BOX_QUERY_OPENAI_API_KEY=sk-...
-BOX_QUERY_OPENAI_MODEL=deepseek-chat
-```
-
-### 语音转写
-
-```dotenv
-BOX_ASR_HANDLER=http
-BOX_ASR_HTTP_URL=http://127.0.0.1:9100/transcribe
-BOX_ASR_HTTP_TOKEN=optional-bearer-token
-```
-
-`POST {"audio": "<base64>", "format": "wav"}` → 返回 `{"text": "..."}`。
-
-### 自定义处理器
-
-实现协议后传给 `BoxRuntime` 即可：
-
-```python
-class QueryHandler(Protocol):
-    def stream(self, project_name: str, question: str) -> Iterator[str]: ...
-
-class AsrHandler(Protocol):
-    def transcribe(self, audio_bytes: bytes, audio_format: str = "wav") -> str: ...
-```
-
-## 接口一览（云端）
-
-| 方法 | 路径 | 鉴权 | 说明 |
-|---|---|---|---|
-| GET | `/healthz` | 无 | 健康检查 |
-| POST | `/register` | `X-Register-Token` | 盒子注册 / 凭据迁移（同 corp 需相同 secret） |
-| WS | `/ws/{client_id}` | 首条 `auth` 消息 HMAC | 盒子长连接 |
-| GET | `/api/public/projects?client_id=` | `X-Api-Key` | 返回 `{connected, projects}`（离线时 `connected=false`） |
-| GET | `/api/public/client_lookup` | `X-Api-Key` | 按 client_id / box_uuid / corp_id 查盒子 |
-| POST | `/api/public/query` | `X-Api-Key` | 非流式问答 |
-| POST | `/api/public/query_stream` | `X-Api-Key` | SSE 流式问答 |
-| POST | `/api/public/transcribe` | `X-Api-Key` | 语音转写 |
-| GET | `/api/clients` | HMAC | 仅返回当前 client 自身 |
-| POST/GET | `/api/{client_id}/projects` | HMAC | 新增/列出项目 |
-| POST | `/api/{client_id}/groups/bind` | HMAC | 群聊绑定项目（项目不存在 404） |
-| GET | `/api/{client_id}/groups` | HMAC | 群绑定列表 |
-| GET | `/api/{client_id}/messages` | HMAC | 按项目 / 群查消息（limit ≤ 1000） |
-| GET | `/api/{client_id}/raw_messages` | HMAC | 盒子轮询：`after_id` + `limit`（≤ 500） |
-| GET | `/api/{client_id}/messages_since?seq=` | HMAC | 按 seq 拉取（升序） |
-| GET | `/api/{client_id}/cloud_seq` | HMAC | 云端当前 seq |
-| GET | `/media/{client_id}/{msg_id}` | HMAC | 媒体下载（校验路径在 `MEDIA_DIR` 内） |
-| POST/GET | `/api/admin/verify`、`/api/admin/clients`、`/api/admin/pull` | `X-Admin-Token` | 凭据校验 / 客户端列表 / 手动拉取 |
-
-### HMAC 签名规则
-
-```
-HTTP:  string_to_sign = f"{METHOD}|{path}|{query}|{timestamp}"
-       signature      = HMAC_SHA256(auth_key, string_to_sign).hexdigest()
-       请求头：X-Client-Id / X-Timestamp / X-Signature（时间窗 ±300s）
-WS:    signature      = HMAC_SHA256(auth_key, f"{client_id}{timestamp}").hexdigest()
-       {"type":"auth","client_id":...,"timestamp":...,"signature":...}
-```
-
-### 盒子侧 WebSocket 消息
-
-云端 → 盒子：`query {id, project_name, question}`、`asr_request {id, audio, format}`、`get_projects {id}`、`ping`、`auth_ok`。
-盒子 → 云端：`auth`、`query_chunk {id, content}`、`query_done {id, answer?}`、`query_response {id, answer, error?}`、`asr_response {id, success, text/error}`、`projects_response {id, projects}`、`pong`。
-
-## 安全设计（相对原始内部版本的修复）
-
-| 原始问题 | 本仓库做法 |
-|---|---|
-| `/register` 无鉴权，且知道 corp_id 就能拿回已有 `auth_key` | 必须携带 `X-Register-Token`；重复注册需 secret 匹配（常量时间比较） |
-| WS 只校验 client 存在，`auth` 失败才断开 | 连接后先等 `auth`，验 HMAC + 时间窗（±300s），失败立即关闭（4003） |
-| `/api/public/*` 无鉴权 | 统一 `X-Api-Key` |
-| `/api/clients` 任一 client 可列全部 | 只返回当前认证 client 自身；全量列表仅在 `/api/admin/clients` |
-| 媒体下载路径拼接无校验 | 按 `MediaFile` 记录查库 + `resolve()` 校验必须在 `MEDIA_DIR` 下 |
-| CORS `*` + credentials | 可配置来源；`*` 时不带 credentials |
-| 所有查询共享 Event / 结果字典，并发互相覆盖 | 每个查询独立 `asyncio.Queue` + `query_id`，并校验回包来自同一 client |
-| `group_project_map` 以 `chat_id` 为主键，多租户串数据 | 复合唯一 `(client_id, chat_id)` |
-| 拉取 worker 硬编码数据库密码、异常不回滚、不用 `next_seq` | 全走环境变量 + ORM；异常 `rollback`；`seq` 取 `max(current, next_seq, seqs)`，无前进时兜底 `+len(messages)`；单条消息 savepoint |
-| 媒体目录未创建导致下载失败 | 下载前 `mkdir(parents=True)` |
-| 盒子 `get_or_create_group` 新建分支返回 None | 修复为返回新建的群对象 |
-| 盒子只处理 `message` / `ping`，查询 / ASR / 项目列表链路缺失 | 补全 `query` / `asr_request` / `get_projects` 及流式回包 |
-| 设备 ID 依赖 `sudo dmidecode/nvme/hdparm` | 纯读取 `/etc/machine-id`、DMI、MAC 等，无 sudo、无 shell |
-| 轮询无游标、重复拉取 | `after_id` 游标 + 本地 `msg_id` 去重 |
-| 配置文件硬编码密钥 / 内网 IP / 证书 | 全部移除，改为环境变量或占位符；仓库内不含任何真实密钥、`.env`、`.pem`、媒体文件 |
-
-## 运行测试
+### 云端：Docker / systemd
 
 ```bash
-pytest -q
+docker build -t wecom-cloud ./cloud
+docker run -d --name wecom-cloud -p 8000:8000 \
+  -e DATABASE_URL=sqlite:////data/wecom_cloud.db \
+  -e REGISTER_TOKEN=... -e PUBLIC_API_KEY=... -e ADMIN_TOKEN=... \
+  -v wecom-data:/data -v /opt/WeWorkFinanceSdk:/opt/WeWorkFinanceSdk:ro \
+  wecom-cloud
 ```
 
-测试不依赖真实企业微信 SDK：`tests/test_pull_worker.py` 使用 `FakeSDK` 模拟拉取 / 解密 / 媒体分片，`tests/test_cloud_ws.py` 用 TestClient 的 WebSocket 扮演盒子完成端到端协议测试。
+systemd 示例（`/etc/systemd/system/wecom-cloud.service`）：
 
-## 已知限制
+```ini
+[Unit]
+Description=WeCom Archive Sync Cloud
+After=network.target
 
-- 会话存档 SDK 仅提供 Linux x86_64 动态库，云端拉取 worker 需在 Linux 上运行（API 本身跨平台）。
-- 企业微信的媒体下载接口 `GetMediaData` 的 ctypes 签名按官方 C 头文件实现，**未在真实 corp 上联调**；如你的 SDK 版本参数顺序不同，请对照 `WeWorkFinanceSdk_C.h` 调整 `cloud/app/wecom_sdk.py` / `box/agent/sdk.py`。
-- 本仓库只负责“同步 + 路由 + 可插拔问答”，不包含前端管理界面；消息检索 / 导出可直接调用表格接口。
-- 多盒子场景：`clients.corp_id` 唯一，一个 corp 对应一个盒子；如需一 corp 多盒子可自行把唯一约束调整为 `(corp_id, client_id)`。
+[Service]
+WorkingDirectory=/opt/wecom-archive-sync/cloud
+EnvironmentFile=/opt/wecom-archive-sync/.env
+ExecStart=/opt/wecom-archive-sync/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
 
-## 许可证
+[Install]
+WantedBy=multi-user.target
+```
 
-MIT，见 [`LICENSE`](LICENSE)。
+### 盒子：systemd
+
+```ini
+[Unit]
+Description=WeCom Archive Sync Box
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/wecom-archive-sync/box
+EnvironmentFile=/opt/wecom-archive-sync/.env
+ExecStart=/opt/wecom-archive-sync/.venv/bin/python -m agent.main
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## API 一览
+
+所有 `/api/public/*` 需 `X-Api-Key: <PUBLIC_API_KEY>`；所有 `/api/admin/*` 需 `X-Admin-Token: <ADMIN_TOKEN>`；`/api/{client_id}/*` 与 `/api/clients` 需盒子签名头 `X-Client-Id` / `X-Timestamp` / `X-Signature`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/healthz` | 健康检查 |
+| POST | `/register` | 盒子注册（`X-Register-Token`） |
+| WS | `/ws/{client_id}` | 盒子长连接（首条消息 `{"type":"auth",...}`） |
+| GET | `/api/public/projects?client_id=` | 盒子在线状态与项目列表 |
+| GET | `/api/public/client_lookup?client_id=&box_uuid=&corp_id=` | 按设备标识查盒子 |
+| POST | `/api/public/query` | 同步查询 |
+| POST | `/api/public/query_stream` | SSE 流式查询（`chunk` / `done` / `error`） |
+| POST | `/api/public/transcribe` | 音频转写（base64） |
+| POST/GET | `/api/{client_id}/projects` | 登记 / 列出项目 |
+| POST | `/api/{client_id}/groups/bind` | 群聊绑定项目 |
+| GET | `/api/{client_id}/groups` | 群聊列表 |
+| GET | `/api/{client_id}/messages` | 消息查询（按项目 / 群 / 数量） |
+| GET | `/api/{client_id}/raw_messages?after_id=&limit=` | 盒子增量拉取兜底 |
+| GET | `/api/{client_id}/messages_since?seq=` | 按 seq 增量 |
+| GET | `/api/{client_id}/cloud_seq` | 云端已拉取 seq |
+| GET | `/media/{client_id}/{msg_id}` | 媒体下载（受路径校验保护） |
+
+### 签名规则
+
+- HTTP：`string_to_sign = "{METHOD}|{path}|{query}|{timestamp}"`，`X-Signature = HMAC-SHA256(auth_key, string_to_sign)`（hex），时间窗 ±300 秒。
+- WebSocket：`auth.signature = HMAC-SHA256(auth_key, "{client_id}{timestamp}")`，同样 ±300 秒。
+- 盒子的 `client_id` / `auth_key` 由云端 `/register` 生成并写入 `client_info.json`；重新注册会返回已有凭证，**不会**在未验证 `secret` 的情况下泄露 `auth_key`。
+
+## 数据与安全
+
+- 仓库**不含**任何真实密钥、私钥、企业 ID、内网 IP、真实聊天记录或媒体文件；`.env.example` 全部为占位值。
+- 官方 `libWeWorkFinanceSdk_C.so` 与 `private_key.pem` 属于企业微信资产，**不要提交到仓库**，由部署方自行放到服务器。
+- 生产部署务必设置 `REGISTER_TOKEN`、`PUBLIC_API_KEY`、`ADMIN_TOKEN` 为随机长字符串，并把 `CORS_ORIGINS` 收敛到实际前端域名。
+- 媒体下载接口会校验解析后的路径必须位于 `MEDIA_DIR` 之内，防止路径穿越。
+- 默认配置下 `/api/public/*` 与 `/api/admin/*` 在未设置对应 Token 时直接拒绝（503），不会裸奔。
+
+## 测试
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+测试覆盖：HMAC 签名与时间窗、WS 认证、注册鉴权与 `auth_key` 不泄露、路径穿越防护、拉取 worker（模拟 SDK）、查询会话超时 / 断线、盒子 store 与 handler、设备 ID 生成等。
+
+## 许可
+
+MIT
